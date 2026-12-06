@@ -1,0 +1,1568 @@
+import { textDecode } from '@borewit/text-codec';
+import type { IGetToken } from '@tokenizer/token';
+import initDebug from 'debug';
+import { createTokenizerView, type IRandomAccessTokenizer, type ITokenizer } from 'strtok3';
+import * as Token from 'token-types';
+import { getMaxChapterCount, getMaxMetadataEntries, readToken, validateAllocation } from '../common/Allocation.js';
+import { BasicParser } from '../common/BasicParser.js';
+import { uint8ArrayToHex } from '../common/Util.js';
+import { Genres } from '../id3v1/ID3v1Parser.js';
+import { type AnyTagValue, type IChapter, type ITrackInfo, TrackType } from '../type.js';
+import { Atom } from './Atom.js';
+import * as AtomToken from './AtomToken.js';
+import { ChapterTrackReferenceBox, Mp4ContentError } from './AtomToken.js';
+
+const debug = initDebug('music-metadata:parser:MP4');
+const tagFormat = 'iTunes';
+const maxChapterTitleBytes = 64 * 1024;
+
+interface IMediaDataRange {
+  offset: number;
+  end: number;
+}
+
+interface IMetadataTag {
+  id: string;
+  value: AnyTagValue;
+  scope?: Atom;
+}
+
+interface IEncoder {
+  lossy: boolean;
+  format: string;
+}
+
+interface ISoundSampleDescription {
+  encoder?: IEncoder;
+  codecProfile?: string;
+  dataFormat: string;
+  dataReferenceIndex: number;
+  description?: {
+    numAudioChannels: number;
+    /**
+     * Number of bits in each uncompressed sound sample
+     */
+    sampleSize?: number;
+    /**
+     * Compression ID
+     */
+    compressionId?: number;
+    packetSize?: number;
+    sampleRate: number;
+  };
+}
+
+interface ITrackDescription {
+  header: AtomToken.ITrackHeaderAtom;
+  soundSampleDescription: ISoundSampleDescription[];
+  sampleDescriptions?: AtomToken.ISampleDescription[];
+  media: {
+    header?: AtomToken.IAtomMdhd;
+  };
+  chapterList?: number[];
+  chapterSampleLookup?: (offset: number) => number;
+  chunkOffsetTable: number[];
+  sampleSize: number;
+  sampleCount: number;
+  sampleSizeTable: number[];
+  sampleToChunkTable: AtomToken.ISampleToChunk[];
+  timeToSampleTable: AtomToken.ITimeToSampleToken[];
+  handler?: AtomToken.IHandlerBox;
+  fragmentStatistics?: IFragmentStatistics;
+  endTime?: number;
+  frameRate?: number;
+
+  duration?: number;
+  sizeInBytes?: number;
+}
+
+interface IFragmentStatistics {
+  cursor: number;
+  start?: number;
+  end: number;
+  sampleCount: number;
+  size: number;
+  timingComplete: boolean;
+  sizesComplete: boolean;
+}
+
+type IAtomParser = (payloadLength: number) => Promise<void>;
+
+const encoderDict: { [dataFormatId: string]: IEncoder } = {
+  raw: {
+    lossy: false,
+    format: 'raw'
+  },
+  MAC3: {
+    lossy: true,
+    format: 'MACE 3:1'
+  },
+  MAC6: {
+    lossy: true,
+    format: 'MACE 6:1'
+  },
+  ima4: {
+    lossy: true,
+    format: 'IMA 4:1'
+  },
+  ulaw: {
+    lossy: true,
+    format: 'uLaw 2:1'
+  },
+  alaw: {
+    lossy: true,
+    format: 'uLaw 2:1'
+  },
+  Qclp: {
+    lossy: true,
+    format: 'QUALCOMM PureVoice'
+  },
+  '.mp3': {
+    lossy: true,
+    format: 'MPEG-1 layer 3'
+  },
+  alac: {
+    lossy: false,
+    format: 'ALAC'
+  },
+  'ac-3': {
+    lossy: true,
+    format: 'AC-3'
+  },
+  'ac-4': {
+    lossy: true,
+    format: 'AC-4'
+  },
+  'ec-3': {
+    lossy: true,
+    format: 'E-AC-3'
+  },
+  fLaC: {
+    lossy: false,
+    format: 'FLAC'
+  },
+  Opus: {
+    lossy: true,
+    format: 'Opus'
+  },
+  mp4a: {
+    lossy: true,
+    format: 'MPEG-4/AAC'
+  },
+  mp4s: {
+    lossy: true,
+    format: 'MP4S'
+  },
+  // Closed Captioning Media, https://developer.apple.com/library/archive/documentation/QuickTime/QTFF/QTFFChap3/qtff3.html#//apple_ref/doc/uid/TP40000939-CH205-SW87
+  c608: {
+    lossy: true,
+    format: 'CEA-608'
+  },
+  c708: {
+    lossy: true,
+    format: 'CEA-708'
+  }
+};
+
+/** Chapter offsets can be revisited even when the total input size is unknown. */
+function supportsSeeking(tokenizer: ITokenizer): tokenizer is ITokenizer & Pick<IRandomAccessTokenizer, 'setPosition'> {
+  return tokenizer.supportsRandomAccess() && 'setPosition' in tokenizer && typeof tokenizer.setPosition === 'function';
+}
+
+/**
+ * Determine if a track carries audio.
+ *
+ * Ref: ISO/IEC 14496-12, 8.5.2: the sample entries in a sample description box are track-type specific,
+ * selected by the handler type of the enclosing track. Only an audio track holds an AudioSampleEntry.
+ * Both the 'soun' and 'audi' handler types are treated as audio.
+ *
+ * Falls back to the sample description when no handler box was found, preserving the previous behavior.
+ */
+function isAudioTrack(track: ITrackDescription): boolean {
+  const [ssd] = track.soundSampleDescription ?? [];
+  if (!ssd) {
+    return false;
+  }
+  if (track.handler) {
+    return track.handler.handlerType === 'soun' || track.handler.handlerType === 'audi';
+  }
+  return !!ssd.description && ssd.description.numAudioChannels > 0;
+}
+
+interface IAudioConfig {
+  objectType: number;
+  channels?: number;
+}
+
+/**
+ * Channel count from an AAC-LC AudioSpecificConfig (ISO/IEC 14496-3). The count in the
+ * sample entry is not reliable for AAC: some encoders leave it at the default of 2.
+ */
+function readAacLcChannels(objectType: number, config: Uint8Array): number | undefined {
+  if (objectType !== 2 || config.length < 2) {
+    return undefined;
+  }
+  const frequencyIndex = ((config[0] & 7) << 1) | (config[1] >>> 7);
+  let channelConfigByte = 1;
+  if (frequencyIndex === 15) {
+    if (config.length < 5) {
+      return undefined;
+    }
+    channelConfigByte = 4;
+  }
+  const channelConfig = (config[channelConfigByte] >>> 3) & 0xf;
+  if (channelConfig >= 1 && channelConfig <= 7) {
+    return channelConfig === 7 ? 8 : channelConfig;
+  }
+  if (channelConfig === 0 && config.length > channelConfigByte + 1) {
+    const pceByte = channelConfigByte + 1;
+    if ((config[pceByte] & 0x80) !== 0) {
+      const profile = config[pceByte] >>> 6;
+      if (profile === 0) {
+        const channels = (config[pceByte] >> 1) & 0x7;
+        if (channels > 0) {
+          return channels;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/*
+ * Parser for the MP4 (MPEG-4 Part 14) container format
+ * Standard: ISO/IEC 14496-14
+ * supporting:
+ * - QuickTime container
+ * - MP4 File Format
+ * - 3GPP file format
+ * - 3GPP2 file format
+ *
+ * MPEG-4 Audio / Part 3 (.m4a)& MPEG 4 Video (m4v, mp4) extension.
+ * Support for Apple iTunes tags as found in a M4A/M4V files.
+ * Ref:
+ *   https://en.wikipedia.org/wiki/ISO_base_media_file_format
+ *   https://developer.apple.com/library/archive/documentation/QuickTime/QTFF/Metadata/Metadata.html
+ *   http://atomicparsley.sourceforge.net/mpeg-4files.html
+ *   https://github.com/sergiomb2/libmp4v2/wiki/iTunesMetadata
+ *   https://wiki.multimedia.cx/index.php/QuickTime_container
+ */
+export class MP4Parser extends BasicParser {
+  private readonly maxChapterCount = getMaxChapterCount(this.options);
+  private static read_BE_Integer(array: Uint8Array, signed: boolean): number {
+    const integerType = (signed ? 'INT' : 'UINT') + array.length * 8 + (array.length > 1 ? '_BE' : '');
+    const token: IGetToken<number | bigint> = (Token as unknown as { [id: string]: IGetToken<number | bigint> })[
+      integerType
+    ];
+    if (!token) {
+      throw new Mp4ContentError(`Token for integer type not found: "${integerType}"`);
+    }
+    return Number(token.get(array, 0));
+  }
+
+  // Metadata and sample tables are buffered; media data is skipped separately.
+  // A bound is also necessary for streams whose total size is unknown.
+  private validatePayloadLength(length: number): void {
+    validateAllocation(length, this.options, message => new Mp4ContentError(message));
+  }
+
+  protected async readToken<T>(token: IGetToken<T>, position?: number): Promise<T> {
+    return readToken(this.tokenizer, token, this.options, position, message => new Mp4ContentError(message));
+  }
+
+  private movieHeader?: AtomToken.IAtomMvhd;
+  private trackDefaults = new Map<number, { duration: number; size: number }>();
+  private tracks = new Map<number, ITrackDescription>();
+  private mediaDataRanges: IMediaDataRange[] = [];
+  private streamedChapters = new Map<number, IChapter>();
+  private streamedChapterCount?: number;
+  private neroChapters: IChapter[] = [];
+  private neroChaptersComplete = false;
+  private hasVideoTrack = false;
+  private hasAudioTrack = false;
+  private remainingAtoms = 0;
+  private maxMetadataEntries = 0;
+  private metadataKeys = new WeakMap<Atom, string[]>();
+  private pendingTags: IMetadataTag[] = [];
+
+  public async parse(): Promise<void> {
+    this.hasVideoTrack = false;
+    this.hasAudioTrack = false;
+    this.maxMetadataEntries = getMaxMetadataEntries(this.options);
+    this.remainingAtoms = AtomToken.maxMp4StructureEntries;
+    this.tracks.clear();
+    this.mediaDataRanges = [];
+    this.streamedChapters.clear();
+    this.streamedChapterCount = undefined;
+    this.neroChapters = [];
+    this.neroChaptersComplete = false;
+    this.trackDefaults.clear();
+    this.movieHeader = undefined;
+    this.pendingTags = [];
+    this.metadataKeys = new WeakMap();
+
+    let remainingFileSize = this.tokenizer.fileInfo.size ?? Number.POSITIVE_INFINITY;
+
+    while (remainingFileSize > 0) {
+      try {
+        const token = await this.tokenizer.peekToken<AtomToken.IAtomHeader>(AtomToken.Header);
+        if (token.name === '\0\0\0\0') {
+          const errMsg = `Error at offset=${this.tokenizer.position}: box.id=0`;
+          debug(errMsg);
+          this.addWarning(errMsg);
+          break;
+        }
+      } catch (error) {
+        if (error instanceof Error) {
+          const errMsg = `Error at offset=${this.tokenizer.position}: ${error.message}`;
+          debug(errMsg);
+          this.addWarning(errMsg);
+        } else {
+          throw error;
+        }
+        break;
+      }
+      const atomsBeforeRoot = this.remainingAtoms;
+      const rootAtom = await Atom.readAtom(
+        this.tokenizer,
+        (atom, remaining) => this.handleAtom(atom, remaining),
+        null,
+        remainingFileSize,
+        () => this.reserveAtom()
+      );
+      // Release the root tree budget; each table is limited separately.
+      this.remainingAtoms = atomsBeforeRoot;
+      remainingFileSize = rootAtom.header.length === 0n ? 0 : remainingFileSize - Number(rootAtom.header.length);
+      // A keys box can follow its ilst. Keep wire order and resolve only within the owning meta box.
+      for (const tag of this.pendingTags) {
+        let id = tag.id;
+        if (tag.scope && id.length === 4 && id.charCodeAt(0) === 0) {
+          const index = [...id].reduce((value, character) => value * 256 + character.charCodeAt(0), 0);
+          const key = this.metadataKeys.get(tag.scope)?.[index - 1];
+          if (key !== undefined) {
+            id = key;
+          } else {
+            this.addWarning(`Unresolved MP4 metadata key index ${index}`);
+          }
+        }
+        await this.metadata.addTag(tagFormat, id, tag.value);
+      }
+      this.pendingTags = [];
+      this.metadataKeys = new WeakMap();
+    }
+
+    if (this.mediaDataRanges.length > 0 && supportsSeeking(this.tokenizer)) {
+      // Track references and sample tables may follow the media data in a trailing moov box.
+      const tokenizer = this.tokenizer;
+      const position = tokenizer.position;
+      try {
+        await this.parseChapters(this.mediaDataRanges);
+      } finally {
+        tokenizer.setPosition(position);
+      }
+    }
+
+    if (this.streamedChapterCount !== undefined && this.streamedChapters.size !== this.streamedChapterCount) {
+      if (this.neroChapters.length === 0) {
+        throw new Mp4ContentError('Chapter chunk exceeding media data bounds');
+      }
+      this.addWarning('Cannot read chapter track: Chapter chunk exceeding media data bounds');
+    }
+
+    // Post process metadata
+    const formatList: string[] = [];
+    this.tracks.forEach(track => {
+      const trackFormats: string[] = [];
+
+      // Sample descriptions are alternative encodings of one track, not separate tracks.
+      for (const ssd of track.soundSampleDescription) {
+        const encoderInfo = ssd.encoder ?? encoderDict[ssd.dataFormat];
+        if (encoderInfo) {
+          trackFormats.push(encoderInfo.format);
+        }
+      }
+
+      if (trackFormats.length >= 1) {
+        formatList.push(trackFormats.join('/'));
+      }
+    });
+
+    if (formatList.length > 0) {
+      this.metadata.setFormat('codec', [...new Set(formatList)].join('+'));
+    }
+
+    const audioTracks = [...this.tracks.values()].filter(isAudioTrack);
+
+    // Both audio and video use the same sample tables and fragment timing.
+    for (const track of this.tracks.values()) {
+      this.calculateTrackTiming(track);
+    }
+
+    for (const audioTrack of audioTracks) {
+      const ssd = audioTrack.soundSampleDescription[0];
+      this.metadata.setFormat('codecProfile', ssd.codecProfile);
+      if (audioTracks.length > 1 && !(ssd.description && audioTrack.media.header)) {
+        this.metadata.setFormat('sampleRate', undefined);
+        this.metadata.setFormat('bitsPerSample', undefined);
+        this.metadata.setFormat('numberOfChannels', undefined);
+      }
+      if (ssd.description && audioTrack.media.header) {
+        this.metadata.setFormat('sampleRate', ssd.description.sampleRate);
+        this.metadata.setFormat('bitsPerSample', ssd.description.sampleSize);
+        this.metadata.setFormat('numberOfChannels', ssd.description.numAudioChannels);
+
+        if (
+          audioTrack.media.header.timeScale === 0 &&
+          audioTrack.timeToSampleTable.length > 0 &&
+          ssd.description.sampleRate > 0
+        ) {
+          const totalSampleSize = audioTrack.timeToSampleTable
+            .map(ttstEntry => ttstEntry.count * ttstEntry.duration)
+            .reduce((total, sampleSize) => total + sampleSize);
+          audioTrack.duration = totalSampleSize / ssd.description.sampleRate;
+        }
+      }
+      const encoderInfo = ssd.encoder ?? encoderDict[ssd.dataFormat];
+      if (encoderInfo) {
+        this.metadata.setFormat('lossless', !encoderInfo.lossy);
+      } else if (audioTracks.length > 1) {
+        this.metadata.setFormat('lossless', undefined);
+      }
+    }
+
+    if (audioTracks.length >= 1) {
+      const firstAudioTrack = audioTracks[0];
+      if (firstAudioTrack.duration) {
+        this.metadata.setFormat('duration', firstAudioTrack.duration);
+        if (firstAudioTrack.sizeInBytes) {
+          this.metadata.setFormat('bitrate', (8 * firstAudioTrack.sizeInBytes) / firstAudioTrack.duration);
+        }
+      }
+    }
+
+    for (const track of this.tracks.values()) {
+      this.metadata.addStreamInfo(this.getTrackInfo(track));
+    }
+
+    this.metadata.setFormat('hasAudio', this.hasAudioTrack || audioTracks.length > 0);
+    this.metadata.setFormat('hasVideo', this.hasVideoTrack);
+    const movieDuration = this.getDuration(this.movieHeader);
+    if (movieDuration !== undefined) {
+      this.metadata.setFormat('containerDuration', movieDuration);
+    } else {
+      const endTimes = [...this.tracks.values()]
+        .filter(track => isAudioTrack(track) || track.handler?.handlerType === 'vide')
+        .map(track => track.endTime);
+      if (endTimes.length > 0 && endTimes.every(endTime => endTime !== undefined)) {
+        this.metadata.setFormat(
+          'containerDuration',
+          endTimes.reduce((maximum, endTime) => Math.max(maximum, endTime), 0)
+        );
+      }
+    }
+
+    if (
+      this.options.includeChapters &&
+      this.neroChapters.length > 0 &&
+      !this.metadata.format.chapters?.some(chapter => chapter.title)
+    ) {
+      // Only the actual final entry can end at the file duration, not a limited or truncated list.
+      const finalChapter = this.neroChapters[this.neroChapters.length - 1];
+      const duration = this.metadata.format.containerDuration ?? this.metadata.format.duration;
+      if (this.neroChaptersComplete && duration !== undefined) {
+        const end = Math.round(duration * (finalChapter.timeScale ?? 1));
+        if (Number.isSafeInteger(end) && end > finalChapter.start) {
+          finalChapter.end = end;
+        }
+      }
+      this.metadata.setFormat('chapters', this.neroChapters);
+    }
+  }
+
+  public async handleAtom(atom: Atom, remaining: number): Promise<void> {
+    if (atom.header.name === 'keys' && atom.parent?.header.name === 'meta') {
+      return this.parseMetadataKeys(atom.parent, remaining);
+    }
+    if (atom.parent) {
+      switch (atom.parent.header.name) {
+        case 'ilst':
+        case '<id>':
+          return this.parseMetadataItemData(atom);
+        case 'moov':
+          switch (atom.header.name) {
+            case 'trak':
+              return this.parseTrackBox(atom);
+            case 'udta':
+              return this.parseTrackBox(atom);
+          }
+          break;
+        case 'moof':
+          switch (atom.header.name) {
+            case 'traf':
+              return this.parseTrackFragmentBox(atom);
+          }
+      }
+    }
+
+    // Track-specific boxes are handled by parseTrackBox's local track context.
+    // An orphan box must not modify whichever track happened to be registered last.
+    if (['chap', 'stsd', 'stsz'].includes(atom.header.name)) {
+      this.validatePayloadLength(remaining);
+      // Retain structural validation of sample tables, including malformed-entry rejection.
+      if (atom.header.name === 'stsd') {
+        await this.readToken(new AtomToken.StsdAtom(remaining, AtomToken.maxMp4StructureEntries));
+      } else if (atom.header.name === 'stsz') {
+        await this.readToken(new AtomToken.StszAtom(remaining));
+      } else {
+        await this.tokenizer.ignore(remaining);
+      }
+      this.addWarning(`Ignoring track-specific atom ${atom.atomPath} outside a track`);
+      return;
+    }
+
+    if (this.atomParsers[atom.header.name]) {
+      if (atom.header.name !== 'mdat') {
+        this.validatePayloadLength(remaining);
+      }
+      return this.atomParsers[atom.header.name](remaining);
+    }
+    debug(`No parser for atom path=${atom.atomPath}, payload-len=${remaining}, ignoring atom`);
+    await this.tokenizer.ignore(remaining);
+  }
+
+  private reserveAtom(): void {
+    if (this.remainingAtoms === 0) {
+      throw new Mp4ContentError('MP4 atom count exceeds entry limit');
+    }
+    --this.remainingAtoms;
+  }
+
+  private assertRetainedEntryCapacity(
+    count: number,
+    collection: string,
+    limit = AtomToken.maxMp4StructureEntries
+  ): void {
+    if (count >= limit) {
+      throw new Mp4ContentError(`${collection} count exceeds entry limit ${limit}`);
+    }
+  }
+
+  private async addTag(id: string, value: AnyTagValue, scope?: Atom): Promise<void> {
+    this.assertRetainedEntryCapacity(this.pendingTags.length, 'MP4 metadata value', this.maxMetadataEntries);
+    this.pendingTags.push({ id, value, scope });
+  }
+
+  private async parseMetadataKeys(scope: Atom, length: number): Promise<void> {
+    if (length < 8) {
+      throw new Mp4ContentError('Truncated metadata keys header');
+    }
+    const data = await this.readToken(new Token.Uint8ArrayType(length));
+    if (Token.UINT32_BE.get(data, 0) !== 0) {
+      throw new Mp4ContentError('Unsupported metadata keys version or flags');
+    }
+    const count = Token.UINT32_BE.get(data, 4);
+    if (count > this.maxMetadataEntries || count > Math.floor((length - 8) / 8)) {
+      throw new Mp4ContentError('Metadata keys count exceeds entry limit or payload bounds');
+    }
+    const keys: string[] = [];
+    let offset = 8;
+    for (let index = 0; index < count; ++index) {
+      if (offset + 8 > length) {
+        throw new Mp4ContentError('Truncated metadata key entry');
+      }
+      const size = Token.UINT32_BE.get(data, offset);
+      if (size < 8 || size > length - offset) {
+        throw new Mp4ContentError('Invalid metadata key entry size');
+      }
+      const namespace = new Token.StringType(4, 'latin1').get(data, offset + 4);
+      keys.push(`${namespace}:${textDecode(data.subarray(offset + 8, offset + size))}`);
+      offset += size;
+    }
+    if (offset !== length) {
+      throw new Mp4ContentError('Unexpected bytes after metadata keys');
+    }
+    if (this.metadataKeys.has(scope)) {
+      this.addWarning('Duplicate MP4 metadata keys table; keeping the first table');
+    } else {
+      this.metadataKeys.set(scope, keys);
+    }
+  }
+
+  private addWarning(message: string) {
+    debug(`Warning: ${message}`);
+    this.metadata.addWarning(message);
+  }
+
+  /**
+   * Parse data of Meta-item-list-atom (item of 'ilst' atom)
+   * @param metaAtom
+   * Ref: https://developer.apple.com/library/content/documentation/QuickTime/QTFF/Metadata/Metadata.html#//apple_ref/doc/uid/TP40000939-CH1-SW8
+   */
+  private parseMetadataItemData(metaAtom: Atom): Promise<void> {
+    let tagKey = metaAtom.header.name;
+    let scope = metaAtom.parent;
+    while (scope && scope.header.name !== 'meta') {
+      scope = scope.parent;
+    }
+    const indexed = scope !== null && tagKey.charCodeAt(0) === 0;
+
+    return metaAtom.readAtoms(
+      this.tokenizer,
+      async child => {
+        const payLoadLength = child.getPayloadLength();
+        switch (child.header.name) {
+          case 'data': // value atom
+            return this.parseValueAtom(tagKey, child, scope ?? undefined);
+
+          case 'name': // name atom (optional)
+          case 'mean':
+          case 'rate': {
+            const name = await this.readToken<AtomToken.INameAtom>(new AtomToken.NameAtom(payLoadLength));
+            if (!indexed) {
+              tagKey += `:${name.name}`;
+            }
+            break;
+          }
+
+          default: {
+            const uint8Array = await this.readToken<Uint8Array>(new Token.Uint8ArrayType(payLoadLength));
+            this.addWarning(
+              `Unsupported meta-item: ${tagKey}[${child.header.name}] => value=${uint8ArrayToHex(uint8Array)} ascii=${textDecode(uint8Array, 'ascii')}`
+            );
+          }
+        }
+      },
+      metaAtom.getPayloadLength()
+    );
+  }
+
+  private async parseValueAtom(tagKey: string, metaAtom: Atom, scope?: Atom): Promise<void> {
+    const length = metaAtom.getPayloadLength();
+    if (length < AtomToken.DataAtomHeader.len) {
+      throw new Mp4ContentError('Truncated data atom header');
+    }
+    const header = await this.readToken(AtomToken.DataAtomHeader);
+    if (header.type.set !== 0) {
+      throw new Mp4ContentError(`Unsupported type-set != 0: ${header.type.set}`);
+    }
+    const bodyLength = length - AtomToken.DataAtomHeader.len;
+    if (this.options.skipCovers && (header.type.type === 13 || header.type.type === 14)) {
+      const body = createTokenizerView(this.tokenizer, bodyLength);
+      try {
+        await body.consumeRemainder();
+      } finally {
+        await body.close();
+      }
+      return;
+    }
+    // Preserve the complete value's allocation policy when buffering its body.
+    this.validatePayloadLength(length);
+    const dataAtom = { ...header, value: await this.readToken(new Token.Uint8ArrayType(bodyLength)) };
+
+    // Use well-known-type table
+    // Ref: https://developer.apple.com/library/content/documentation/QuickTime/QTFF/Metadata/Metadata.html#//apple_ref/doc/uid/TP40000939-CH1-SW35
+    switch (dataAtom.type.type) {
+      case 0: // reserved: Reserved for use where no type needs to be indicated
+        switch (tagKey) {
+          case 'trkn':
+          case 'disk': {
+            const num = Token.UINT8.get(dataAtom.value, 3);
+            const of = Token.UINT8.get(dataAtom.value, 5);
+            // console.log("  %s[data] = %s/%s", tagKey, num, of);
+            await this.addTag(tagKey, `${num}/${of}`, scope);
+            break;
+          }
+
+          case 'gnre': {
+            const genreInt = Token.UINT8.get(dataAtom.value, 1);
+            const genreStr = Genres[genreInt - 1];
+            // console.log("  %s[data] = %s", tagKey, genreStr);
+            await this.addTag(tagKey, genreStr, scope);
+            break;
+          }
+
+          case 'rate': {
+            const rate = textDecode(dataAtom.value, 'ascii');
+            await this.addTag(tagKey, rate, scope);
+            break;
+          }
+
+          default:
+            debug(`unknown proprietary value type for: ${metaAtom.atomPath}`);
+        }
+        break;
+
+      case 1: // UTF-8: Without any count or NULL terminator
+      case 18: // Unknown: Found in m4b in combination with a '©gen' tag
+        await this.addTag(tagKey, textDecode(dataAtom.value), scope);
+        break;
+
+      case 13: // JPEG
+        await this.addTag(
+          tagKey,
+          {
+            format: 'image/jpeg',
+            data: Uint8Array.from(dataAtom.value)
+          },
+          scope
+        );
+        break;
+
+      case 14: // PNG
+        await this.addTag(
+          tagKey,
+          {
+            format: 'image/png',
+            data: Uint8Array.from(dataAtom.value)
+          },
+          scope
+        );
+        break;
+
+      case 21: // BE Signed Integer
+        await this.addTag(tagKey, MP4Parser.read_BE_Integer(dataAtom.value, true), scope);
+        break;
+
+      case 22: // BE Unsigned Integer
+        await this.addTag(tagKey, MP4Parser.read_BE_Integer(dataAtom.value, false), scope);
+        break;
+
+      case 65: // An 8-bit signed integer
+        await this.addTag(tagKey, Token.INT8.get(dataAtom.value, 0), scope);
+        break;
+
+      case 66: // A big-endian 16-bit signed integer
+        await this.addTag(tagKey, Token.INT16_BE.get(dataAtom.value, 0), scope);
+        break;
+
+      case 67: // A big-endian 32-bit signed integer
+        await this.addTag(tagKey, Token.INT32_BE.get(dataAtom.value, 0), scope);
+        break;
+
+      default:
+        this.addWarning(`atom key=${tagKey}, has unknown well-known-type (data-type): ${dataAtom.type.type}`);
+    }
+  }
+
+  private getDuration(header?: AtomToken.IAtomMxhd): number | undefined {
+    if (
+      header &&
+      header.timeScale > 0 &&
+      header.duration > 0 &&
+      header.duration !== 0xffffffff &&
+      header.duration !== Number(0xffffffffffffffffn)
+    ) {
+      return header.duration / header.timeScale;
+    }
+    return undefined;
+  }
+
+  private calculateTrackTiming(track: ITrackDescription): void {
+    const timeScale = track.media.header?.timeScale;
+    track.duration = this.getDuration(track.media.header);
+    track.endTime = track.duration;
+    let sampleCount = track.timeToSampleTable.reduce((sum, entry) => sum + entry.count, 0);
+    let timeUnits = track.timeToSampleTable.reduce((sum, entry) => sum + entry.count * entry.duration, 0);
+    const fragments = track.fragmentStatistics;
+    if (fragments) {
+      const size = (track.sizeInBytes ?? 0) + fragments.size;
+      const sizesComplete = (track.sampleCount === 0 || track.sizeInBytes !== undefined) && fragments.sizesComplete;
+      sampleCount += fragments.sampleCount;
+      if (sizesComplete && Number.isSafeInteger(size)) {
+        track.sizeInBytes = size;
+      } else {
+        track.sizeInBytes = undefined;
+      }
+      if (
+        fragments.timingComplete &&
+        timeScale &&
+        fragments.start !== undefined &&
+        Number.isSafeInteger(fragments.end)
+      ) {
+        timeUnits += fragments.end - fragments.start;
+        track.duration = Math.max(track.duration ?? 0, timeUnits / timeScale);
+        track.endTime = Math.max(fragments.end / timeScale, track.duration);
+      } else {
+        timeUnits = 0;
+      }
+    } else if (track.duration === undefined && timeScale && timeUnits > 0) {
+      track.duration = timeUnits / timeScale;
+      track.endTime = track.duration;
+    }
+    if (timeScale && timeUnits > 0 && sampleCount > 0 && Number.isSafeInteger(sampleCount)) {
+      track.frameRate = (sampleCount * timeScale) / timeUnits;
+    }
+    if (
+      track.duration === undefined &&
+      this.movieHeader &&
+      track.header.duration > 0 &&
+      track.header.duration !== 0xffffffff &&
+      track.header.duration !== Number(0xffffffffffffffffn) &&
+      this.movieHeader.timeScale > 0
+    ) {
+      track.duration = track.header.duration / this.movieHeader.timeScale;
+      track.endTime = track.duration;
+    }
+  }
+
+  private aggregateFragment(
+    track: ITrackDescription,
+    header: AtomToken.ITrackFragmentHeaderBox,
+    run: AtomToken.ITrackRunBox,
+    decodeTime?: number
+  ): void {
+    if (run.sampleCount === 0) {
+      return;
+    }
+    const defaults = this.trackDefaults.get(track.header.trackId);
+    const fragments = (track.fragmentStatistics ??= {
+      cursor: track.timeToSampleTable.reduce((sum, entry) => sum + entry.count * entry.duration, 0),
+      end: 0,
+      sampleCount: 0,
+      size: 0,
+      timingComplete: true,
+      sizesComplete: true
+    });
+    fragments.cursor = decodeTime ?? fragments.cursor;
+    fragments.start = fragments.start === undefined ? fragments.cursor : Math.min(fragments.start, fragments.cursor);
+    const defaultDuration = header.defaultSampleDuration ?? defaults?.duration;
+    const defaultSize = header.defaultSampleSize ?? defaults?.size;
+    if (run.flags.sampleDurationPresent) {
+      fragments.cursor += run.duration;
+      fragments.timingComplete &&= run.timingComplete;
+    } else if (defaultDuration !== undefined && defaultDuration > 0) {
+      fragments.cursor += defaultDuration * run.sampleCount;
+    } else {
+      fragments.timingComplete = false;
+    }
+    if (run.flags.sampleSizePresent) {
+      fragments.size += run.size;
+    } else if (defaultSize !== undefined) {
+      fragments.size += defaultSize * run.sampleCount;
+    } else {
+      fragments.sizesComplete = false;
+    }
+    fragments.sampleCount += run.sampleCount;
+    fragments.end = Math.max(fragments.end, fragments.cursor);
+  }
+
+  private getTrackInfo(track: ITrackDescription): ITrackInfo {
+    const info: ITrackInfo = {
+      id: track.header.trackId,
+      flagEnabled: (track.header.flags & 1) !== 0
+    };
+    switch (track.handler?.handlerType) {
+      case 'soun':
+      case 'audi':
+        info.type = TrackType.audio;
+        break;
+      case 'vide':
+        info.type = TrackType.video;
+        break;
+      case 'text':
+      case 'sbtl':
+      case 'subt':
+      case 'clcp':
+        info.type = TrackType.subtitle;
+        break;
+      case 'meta':
+      case 'mdta':
+        info.type = TrackType.metadata;
+        break;
+      default:
+        if (isAudioTrack(track)) {
+          info.type = TrackType.audio;
+        }
+    }
+
+    const mediaHeader = track.media.header;
+    if (mediaHeader) {
+      if (mediaHeader.timeScale > 0) {
+        info.timeBase = { numerator: 1, denominator: mediaHeader.timeScale };
+      }
+      // ISO BMFF stores three lowercase letters in three 5-bit fields.
+      const letters = [10, 5, 0].map(shift => (mediaHeader.language >> shift) & 0x1f);
+      if (letters.every(letter => letter >= 1 && letter <= 26)) {
+        info.language = String.fromCharCode(...letters.map(letter => letter + 0x60));
+      }
+    }
+    if (track.duration !== undefined) {
+      info.duration = track.duration;
+    }
+    const size = track.sizeInBytes;
+    if (size !== undefined && info.duration && info.duration > 0) {
+      info.bitrate = (8 * size) / info.duration;
+    }
+
+    const ssd = track.soundSampleDescription[0];
+    if (ssd) {
+      info.codecId = ssd.dataFormat;
+      const encoder = ssd.encoder ?? encoderDict[ssd.dataFormat];
+      info.codecName = encoder?.format ?? `<${ssd.dataFormat}>`;
+      if (info.type === TrackType.audio) {
+        if (encoder) {
+          info.lossless = !encoder.lossy;
+        }
+        if (ssd.description) {
+          info.audio = {};
+          if (ssd.description.sampleRate > 0) {
+            info.audio.samplingFrequency = ssd.description.sampleRate;
+          }
+          if (ssd.description.numAudioChannels > 0) {
+            info.audio.channels = ssd.description.numAudioChannels;
+          }
+          if (ssd.description.sampleSize && ssd.description.sampleSize > 0) {
+            info.audio.bitDepth = ssd.description.sampleSize;
+          }
+        }
+      }
+    }
+    // A VisualSampleEntry has width and height 16 bytes after the SampleEntry base.
+    const description = track.sampleDescriptions?.[0]?.description;
+    if (info.type === TrackType.video) {
+      info.video = {};
+      if (track.frameRate !== undefined) {
+        info.video.frameRate = track.frameRate;
+      }
+      if (track.header.displayWidth && track.header.displayHeight) {
+        info.video.displayWidth = track.header.displayWidth;
+        info.video.displayHeight = track.header.displayHeight;
+      }
+    }
+    if (info.video && description && description.length >= 20) {
+      const pixelWidth = Token.UINT16_BE.get(description, 16);
+      const pixelHeight = Token.UINT16_BE.get(description, 18);
+      if (pixelWidth > 0 && pixelHeight > 0) {
+        info.video.pixelWidth = pixelWidth;
+        info.video.pixelHeight = pixelHeight;
+      }
+    }
+    return info;
+  }
+
+  private async parseTrackBox(trakBox: Atom): Promise<void> {
+    // The handler and header can occur in any order; resolve them after parsing the track.
+    const track: Omit<ITrackDescription, 'header'> & { header?: AtomToken.ITrackHeaderAtom } = {
+      media: {},
+      soundSampleDescription: [],
+      chunkOffsetTable: [],
+      sampleSize: 0,
+      sampleCount: 0,
+      sampleSizeTable: [],
+      sampleToChunkTable: [],
+      timeToSampleTable: []
+    };
+
+    await trakBox.readAtoms(
+      this.tokenizer,
+      async child => {
+        const payLoadLength = child.getPayloadLength();
+        switch (child.header.name) {
+          case 'chap': {
+            const chap = await this.readToken(
+              new ChapterTrackReferenceBox(payLoadLength, AtomToken.maxMp4StructureEntries)
+            );
+
+            track.chapterList = chap;
+            break;
+          }
+
+          case 'tkhd': // TrackHeaderBox
+            track.header = await this.readToken(new AtomToken.TrackHeaderAtom(payLoadLength));
+            break;
+
+          case 'hdlr': // Media handler; metadata and data handlers do not identify the track type.
+            // QuickTime File Format, Media atom: Handler reference atom ('hdlr').
+            // https://developer.apple.com/documentation/quicktime-file-format/media_atom/handler_reference_atom
+            if (child.parent?.header.name !== 'mdia' || child.parent.parent !== trakBox) {
+              await this.tokenizer.ignore(payLoadLength);
+              break;
+            }
+            track.handler = await this.readToken(new AtomToken.HandlerBox(payLoadLength));
+
+            if (track.handler.handlerType === 'audi' || track.handler.handlerType === 'soun') {
+              this.hasAudioTrack = true;
+            } else if (track.handler.handlerType === 'vide') {
+              this.hasVideoTrack = true;
+            }
+            break;
+
+          case 'mdhd': {
+            // Parse media header (mdhd) box
+            const mdhd_data = await this.readToken(new AtomToken.MdhdAtom(payLoadLength));
+            track.media.header = mdhd_data;
+            break;
+          }
+
+          case 'stco':
+          case 'co64': {
+            const token =
+              child.header.name === 'co64'
+                ? new AtomToken.Co64Atom(payLoadLength, AtomToken.maxMp4StructureEntries)
+                : new AtomToken.StcoAtom(payLoadLength, AtomToken.maxMp4StructureEntries);
+            const stco = await this.readToken(token);
+
+            track.chunkOffsetTable = stco.entries; // remember chunk offsets
+            break;
+          }
+
+          case 'stsc': {
+            // sample-to-Chunk box
+            const stsc = await this.readToken(new AtomToken.StscAtom(payLoadLength, AtomToken.maxMp4StructureEntries));
+
+            track.sampleToChunkTable = stsc.entries;
+            break;
+          }
+
+          case 'stsd': {
+            // sample description box
+            const stsd = await this.readToken(new AtomToken.StsdAtom(payLoadLength, AtomToken.maxMp4StructureEntries));
+
+            track.sampleDescriptions = stsd.table;
+            track.soundSampleDescription = stsd.table.map(dfEntry => this.parseSoundSampleDescription(dfEntry));
+            break;
+          }
+
+          case 'stts': {
+            // time-to-sample table
+            const stts = await this.readToken(new AtomToken.SttsAtom(payLoadLength, AtomToken.maxMp4StructureEntries));
+
+            track.timeToSampleTable = stts.entries;
+            break;
+          }
+
+          case 'stsz': {
+            // References and handlers may appear later; retain a bounded chapter prefix for any track.
+            const stsz = await this.readToken(
+              new AtomToken.StszAtom(payLoadLength, this.options.includeChapters ? this.maxChapterCount : 0)
+            );
+            track.sampleSize = stsz.sampleSize;
+            track.sampleCount = stsz.numberOfEntries;
+            track.sampleSizeTable = stsz.entries;
+            track.sizeInBytes = stsz.totalSize;
+            break;
+          }
+
+          case 'dinf':
+          case 'vmhd':
+          case 'smhd':
+            debug(`Ignoring: ${child.header.name}`);
+            await this.tokenizer.ignore(payLoadLength);
+            break;
+
+          default: {
+            if (
+              child.parent?.header.name === 'ilst' ||
+              child.parent?.header.name === '<id>' ||
+              (child.header.name === 'keys' && child.parent?.header.name === 'meta')
+            ) {
+              await this.handleAtom(child, payLoadLength);
+              break;
+            }
+            debug(`Unexpected track box: ${child.header.name}`);
+            await this.tokenizer.ignore(payLoadLength);
+          }
+        }
+      },
+      trakBox.getPayloadLength()
+    );
+    // Register track
+    if (track.header) {
+      if (!this.tracks.has(track.header.trackId)) {
+        this.assertRetainedEntryCapacity(this.tracks.size, 'MP4 track');
+      }
+      this.tracks.set(track.header.trackId, { ...track, header: track.header });
+    }
+  }
+
+  private async parseTrackFragmentBox(trafBox: Atom): Promise<void> {
+    let tfhd: AtomToken.ITrackFragmentHeaderBox | undefined;
+    let decodeTime: number | undefined;
+    const runs: AtomToken.ITrackRunBox[] = [];
+    let remainingSamples = AtomToken.maxMp4StructureEntries;
+    await trafBox.readAtoms(
+      this.tokenizer,
+      async child => {
+        const length = child.getPayloadLength();
+        switch (child.header.name) {
+          case 'tfhd':
+            tfhd = await this.readToken(new AtomToken.TrackFragmentHeaderBox(length));
+            break;
+          case 'tfdt': {
+            const data = await this.readToken(new Token.Uint8ArrayType(length));
+            if (length < 4 || (data[0] === 0 && length < 8) || (data[0] === 1 && length < 12)) {
+              throw new Mp4ContentError('Truncated tfdt box');
+            }
+            if (data[0] === 0) {
+              decodeTime = Token.UINT32_BE.get(data, 4);
+            } else if (data[0] === 1) {
+              decodeTime = Number(Token.UINT64_BE.get(data, 4));
+            } else {
+              throw new Mp4ContentError('Invalid tfdt version');
+            }
+            if (!Number.isSafeInteger(decodeTime)) {
+              throw new Mp4ContentError('Unsafe tfdt decode time');
+            }
+            break;
+          }
+          case 'trun': {
+            const run = await this.readToken(new AtomToken.TrackRunBox(length, remainingSamples));
+            remainingSamples -= run.explicitSampleCount;
+            runs.push(run);
+            break;
+          }
+          default:
+            await this.tokenizer.ignore(length);
+        }
+      },
+      trafBox.getPayloadLength()
+    );
+    if (tfhd) {
+      const track = this.tracks.get(tfhd.trackId);
+      for (const run of runs) {
+        if (track) {
+          this.aggregateFragment(track, tfhd, run, decodeTime);
+        }
+        decodeTime = undefined;
+      }
+    }
+  }
+
+  private atomParsers: { [id: string]: IAtomParser } = {
+    /**
+     * Parse movie header (mvhd) atom
+     * Ref: https://developer.apple.com/library/archive/documentation/QuickTime/QTFF/QTFFChap2/qtff2.html#//apple_ref/doc/uid/TP40000939-CH204-56313
+     */
+    mvhd: async (len: number) => {
+      const mvhd = await this.readToken<AtomToken.IAtomMvhd>(new AtomToken.MvhdAtom(len));
+      this.movieHeader = mvhd;
+      this.metadata.setFormat('creationTime', mvhd.creationTime);
+      this.metadata.setFormat('modificationTime', mvhd.modificationTime);
+    },
+
+    chpl: async (len: number) => {
+      if (this.options.includeChapters) {
+        const token = new AtomToken.ChapterListAtom(len, this.maxChapterCount, () => {
+          this.addWarning(`Chapter count exceeds the ${this.maxChapterCount} chapter limit`);
+        });
+        this.neroChapters = await this.readToken(token);
+        this.neroChaptersComplete = token.isComplete;
+      } else {
+        await this.tokenizer.ignore(len);
+      }
+    },
+
+    trex: async (len: number) => {
+      const data = await this.readToken(new Token.Uint8ArrayType(len));
+      if (len < 24) {
+        throw new Mp4ContentError('Truncated trex box');
+      }
+      const trackId = Token.UINT32_BE.get(data, 4);
+      if (!this.trackDefaults.has(trackId)) {
+        this.assertRetainedEntryCapacity(this.trackDefaults.size, 'MP4 track-default');
+      }
+      this.trackDefaults.set(trackId, {
+        duration: Token.UINT32_BE.get(data, 12),
+        size: Token.UINT32_BE.get(data, 16)
+      });
+    },
+
+    /**
+     * Parse mdat atom.
+     * Will scan for chapters
+     */
+    mdat: async (len: number) => {
+      const range = { offset: this.tokenizer.position, end: this.tokenizer.position + len };
+      if (this.options.includeChapters) {
+        if (supportsSeeking(this.tokenizer)) {
+          this.assertRetainedEntryCapacity(this.mediaDataRanges.length, 'MP4 media-data range');
+          this.mediaDataRanges.push(range);
+        } else {
+          await this.parseChapters([range], true);
+        }
+      }
+      await this.tokenizer.ignore(range.end - this.tokenizer.position);
+    },
+
+    ftyp: async (len: number) => {
+      if (len < 8 || len % AtomToken.ftyp.len !== 0) {
+        throw new Mp4ContentError(`Invalid ftyp payload length: ${len}`);
+      }
+      const typeCount = len / AtomToken.ftyp.len;
+      if (typeCount > AtomToken.maxMp4StructureEntries) {
+        throw new Mp4ContentError(
+          `ftyp entry count ${typeCount} exceeds entry limit ${AtomToken.maxMp4StructureEntries}`
+        );
+      }
+
+      const types = [];
+      while (len > 0) {
+        const ftype = await this.readToken<AtomToken.IAtomFtyp>(AtomToken.ftyp);
+        len -= AtomToken.ftyp.len;
+        const value = ftype.type.replace(/\W/g, '');
+        if (value.length > 0) {
+          types.push(value); // unshift for backward compatibility
+        }
+      }
+      debug(`ftyp: ${types.join('/')}`);
+      const x = [...new Set(types)].join('/');
+      this.metadata.setFormat('container', x);
+    },
+
+    date: async (len: number) => {
+      const date = await this.readToken(new Token.StringType(len, 'utf-8'));
+      await this.addTag('date', date);
+    }
+  };
+
+  /**
+   * @param sampleDescription
+   * Ref: https://developer.apple.com/library/archive/documentation/QuickTime/QTFF/QTFFChap3/qtff3.html#//apple_ref/doc/uid/TP40000939-CH205-128916
+   */
+  private parseSoundSampleDescription(sampleDescription: AtomToken.ISampleDescription): ISoundSampleDescription {
+    const ssd: ISoundSampleDescription = {
+      dataFormat: sampleDescription.dataFormat,
+      dataReferenceIndex: sampleDescription.dataReferenceIndex
+    };
+
+    let offset = 0;
+    const { description } = sampleDescription;
+    // Only an AudioSampleEntry carries a sound sample description; it is at least 20 bytes beyond the
+    // 16-byte SampleEntry base. A shorter description belongs to another sample entry class, or is truncated.
+    if (description && description.length >= AtomToken.SoundSampleDescriptionVersion.len) {
+      const version = AtomToken.SoundSampleDescriptionVersion.get(description, offset);
+      offset += AtomToken.SoundSampleDescriptionVersion.len;
+
+      if (version.version === 0 || version.version === 1) {
+        // Sound Sample Description (Version 0)
+        if (description.length >= offset + AtomToken.SoundSampleDescriptionV0.len) {
+          ssd.description = AtomToken.SoundSampleDescriptionV0.get(description, offset);
+          if (ssd.dataFormat === 'mp4a') {
+            const childOffset = offset + AtomToken.SoundSampleDescriptionV0.len + (version.version === 1 ? 16 : 0);
+            if (childOffset > description.length) {
+              throw new Mp4ContentError('Truncated mp4a sound sample description');
+            }
+            const audioConfig = this.readAudioConfig(description, childOffset);
+            if (audioConfig?.objectType === 36) {
+              ssd.encoder = { format: 'MPEG-4/ALS', lossy: false };
+            }
+            // Escaped Audio Object Type 42 identifies USAC (xHE-AAC).
+            if (audioConfig?.objectType === 42) {
+              ssd.codecProfile = 'xHE-AAC';
+            }
+            if (audioConfig?.channels) {
+              ssd.description.numAudioChannels = audioConfig.channels;
+            }
+          }
+        } else {
+          debug(`Warning: sound-sample-description too short: ${description.length} bytes`);
+        }
+      } else {
+        debug(`Warning: sound-sample-description ${version} not implemented`);
+      }
+    }
+    return ssd;
+  }
+
+  /** Read codec configuration only inside the bounded AudioSampleEntry child boxes. */
+  private readAudioConfig(data: Uint8Array, offset: number): IAudioConfig | undefined {
+    while (offset < data.length) {
+      this.reserveAtom();
+      if (data.length - offset < 8) {
+        throw new Mp4ContentError('Truncated mp4a child box header');
+      }
+      let size = Token.UINT32_BE.get(data, offset);
+      const name = AtomToken.Header.get(data, offset).name;
+      let headerSize = 8;
+      if (size === 1) {
+        if (data.length - offset < 16) {
+          throw new Mp4ContentError('Truncated mp4a extended child box header');
+        }
+        const extendedSize = Token.UINT64_BE.get(data, offset + 8);
+        if (extendedSize > BigInt(data.length - offset)) {
+          throw new Mp4ContentError('mp4a child box exceeds sample entry');
+        }
+        size = Number(extendedSize);
+        headerSize = 16;
+      } else if (size === 0) {
+        size = data.length - offset;
+      }
+      if (size < headerSize || size > data.length - offset) {
+        throw new Mp4ContentError('Invalid mp4a child box size');
+      }
+      if (name === 'esds') {
+        return this.readEsdsAudioConfig(data.subarray(offset + headerSize, offset + size));
+      }
+      offset += size;
+    }
+  }
+
+  /** ISO/IEC 14496-1 descriptor sizes have at most four base-128 bytes. */
+  private *readDescriptors(data: Uint8Array, offset: number) {
+    while (offset < data.length) {
+      this.reserveAtom();
+      const tag = data[offset++];
+      let size = 0;
+      for (let i = 0; ; i++) {
+        if (offset >= data.length || i === 4) {
+          throw new Mp4ContentError('Truncated or invalid MPEG-4 descriptor length');
+        }
+        const byte = data[offset++];
+        size = (size << 7) | (byte & 0x7f);
+        if (!(byte & 0x80)) {
+          break;
+        }
+      }
+      if (size > data.length - offset) {
+        throw new Mp4ContentError('MPEG-4 descriptor exceeds its parent');
+      }
+      yield { tag, body: data.subarray(offset, offset + size) };
+      offset += size;
+    }
+  }
+
+  private readEsdsAudioConfig(data: Uint8Array): IAudioConfig | undefined {
+    if (data.length < 4) {
+      throw new Mp4ContentError('Truncated esds full-box header');
+    }
+    for (const es of this.readDescriptors(data, 4)) {
+      if (es.tag !== 3) {
+        continue;
+      }
+      if (es.body.length < 3) {
+        throw new Mp4ContentError('Truncated ES descriptor');
+      }
+      const flags = es.body[2];
+      let offset = 3 + (flags & 0x80 ? 2 : 0);
+      if (flags & 0x40) {
+        if (offset >= es.body.length) {
+          throw new Mp4ContentError('Truncated ES URL length');
+        }
+        offset += 1 + es.body[offset];
+      }
+      offset += flags & 0x20 ? 2 : 0;
+      if (offset > es.body.length) {
+        throw new Mp4ContentError('Truncated optional ES descriptor fields');
+      }
+      for (const decoder of this.readDescriptors(es.body, offset)) {
+        if (decoder.tag !== 4) {
+          continue;
+        }
+        if (decoder.body.length < 13) {
+          throw new Mp4ContentError('Truncated decoder configuration');
+        }
+        // AudioSpecificConfig is defined for MPEG-4 Audio (0x40), stream type Audio (5).
+        if (decoder.body[0] !== 0x40 || decoder.body[1] >>> 2 !== 5) {
+          continue;
+        }
+        for (const specific of this.readDescriptors(decoder.body, 13)) {
+          if (specific.tag !== 5) {
+            continue;
+          }
+          if (specific.body.length === 0 || (specific.body[0] >>> 3 === 31 && specific.body.length < 2)) {
+            throw new Mp4ContentError('Truncated AudioSpecificConfig object type');
+          }
+          const type = specific.body[0] >>> 3;
+          if (type === 31) {
+            return { objectType: 32 + ((specific.body[0] & 7) << 3) + (specific.body[1] >>> 5) };
+          }
+          return { objectType: type, channels: readAacLcChannels(type, specific.body) };
+        }
+      }
+    }
+  }
+
+  private async parseChapters(mediaDataRanges: IMediaDataRange[], forwardOnly = false): Promise<void> {
+    for (const track of this.tracks.values()) {
+      for (const id of track.chapterList ?? []) {
+        const chapterTrack = this.tracks.get(id);
+        if (
+          !chapterTrack ||
+          chapterTrack === track ||
+          (chapterTrack.handler && !['text', 'sbtl'].includes(chapterTrack.handler.handlerType))
+        ) {
+          continue;
+        }
+        try {
+          await this.parseChapterTrack(chapterTrack, track, mediaDataRanges, forwardOnly);
+        } catch (error) {
+          // A broken QuickTime track must not hide an independently usable Nero list.
+          if (this.neroChapters.length === 0 || !(error instanceof Mp4ContentError)) {
+            throw error;
+          }
+          this.streamedChapterCount = undefined;
+          this.streamedChapters.clear();
+          this.addWarning(`Cannot read chapter track: ${error.message}`);
+        }
+        return;
+      }
+    }
+  }
+
+  private async parseChapterTrack(
+    chapterTrack: ITrackDescription,
+    track: ITrackDescription,
+    mediaDataRanges: IMediaDataRange[],
+    forwardOnly: boolean
+  ): Promise<void> {
+    const timeScale = chapterTrack.media.header?.timeScale;
+    if (timeScale === undefined || timeScale <= 0) {
+      throw new Mp4ContentError('Invalid chapter track timescale');
+    }
+    const sampleCount = Math.min(chapterTrack.sampleCount, this.maxChapterCount);
+    if (chapterTrack.sampleCount > this.maxChapterCount) {
+      this.addWarning(`Chapter count exceeds the ${this.maxChapterCount} chapter limit`);
+    }
+    if (forwardOnly) {
+      this.streamedChapterCount = sampleCount;
+    }
+    const chapters: IChapter[] = [];
+    let sampleIndex = 0;
+    let timeRun = 0;
+    let samplesInTimeRun = chapterTrack.timeToSampleTable[0]?.count ?? 0;
+    let start = 0;
+    const chunkRuns = chapterTrack.sampleToChunkTable;
+    for (let run = 0; run < chunkRuns.length && sampleIndex < sampleCount; ++run) {
+      const { firstChunk, samplesPerChunk } = chunkRuns[run];
+      const nextFirstChunk = chunkRuns[run + 1]?.firstChunk ?? chapterTrack.chunkOffsetTable.length + 1;
+      if (
+        (run === 0 && firstChunk !== 1) ||
+        firstChunk < 1 ||
+        samplesPerChunk === 0 ||
+        nextFirstChunk <= firstChunk ||
+        nextFirstChunk > chapterTrack.chunkOffsetTable.length + 1
+      ) {
+        throw new Mp4ContentError('Invalid chapter sample-to-chunk table');
+      }
+      for (let chunk = firstChunk - 1; chunk < nextFirstChunk - 1 && sampleIndex < sampleCount; ++chunk) {
+        let offset = chapterTrack.chunkOffsetTable[chunk];
+        for (let sample = 0; sample < samplesPerChunk && sampleIndex < sampleCount; ++sample) {
+          while (samplesInTimeRun === 0 && timeRun < chapterTrack.timeToSampleTable.length) {
+            samplesInTimeRun = chapterTrack.timeToSampleTable[++timeRun]?.count ?? 0;
+          }
+          const timing = chapterTrack.timeToSampleTable[timeRun];
+          if (!timing) {
+            throw new Mp4ContentError('Missing chapter sample timing');
+          }
+          const end = start + timing.duration;
+          if (!Number.isSafeInteger(end)) {
+            throw new Mp4ContentError('Chapter end exceeds Number.MAX_SAFE_INTEGER');
+          }
+          const size = chapterTrack.sampleSize || chapterTrack.sampleSizeTable[sampleIndex];
+          const deferred = forwardOnly && (this.streamedChapters.has(sampleIndex) || offset >= mediaDataRanges[0].end);
+          if (!deferred) {
+            if (
+              !Number.isSafeInteger(offset) ||
+              !Number.isSafeInteger(size) ||
+              size < 0 ||
+              !mediaDataRanges.some(range => offset >= range.offset && size <= range.end - offset)
+            ) {
+              throw new Mp4ContentError('Chapter chunk exceeding media data bounds');
+            }
+            if (forwardOnly && offset < this.tokenizer.position) {
+              throw new Mp4ContentError('Chapter chunk exceeding media data bounds');
+            }
+            // Oversized or empty title samples retain their timestamps without buffering their data.
+            const title =
+              size < 2 || size > maxChapterTitleBytes
+                ? ''
+                : await this.readToken(new AtomToken.ChapterText(size), offset);
+            const chapter: IChapter = {
+              title,
+              timeScale,
+              start,
+              end
+            };
+            if (
+              track.chunkOffsetTable.length > 0 &&
+              track.sampleToChunkTable.length > 0 &&
+              track.timeToSampleTable.length > 0
+            ) {
+              track.chapterSampleLookup ??= this.createSampleOffsetLookup(track);
+              chapter.sampleOffset = track.chapterSampleLookup(offset + size);
+            }
+            if (forwardOnly) {
+              this.streamedChapters.set(sampleIndex, chapter);
+            } else {
+              chapters.push(chapter);
+            }
+          }
+          offset += size;
+          start = end;
+          --samplesInTimeRun;
+          ++sampleIndex;
+        }
+      }
+    }
+    if (sampleIndex < sampleCount) {
+      throw new Mp4ContentError('Missing chapter sample-to-chunk entries');
+    }
+    if (!forwardOnly) {
+      this.metadata.setFormat('chapters', chapters);
+    } else if (this.streamedChapters.size === sampleCount) {
+      this.metadata.setFormat(
+        'chapters',
+        [...this.streamedChapters].sort(([left], [right]) => left - right).map(([, chapter]) => chapter)
+      );
+    }
+  }
+
+  /** Advance across monotone queries; restart for backward queries without sorting file tables. */
+  private createSampleOffsetLookup(track: ITrackDescription): (offset: number) => number {
+    let previousChunk = 0;
+    for (const entry of track.sampleToChunkTable) {
+      if (
+        (previousChunk === 0 && entry.firstChunk !== 1) ||
+        entry.firstChunk <= previousChunk ||
+        entry.samplesPerChunk === 0
+      ) {
+        throw new Mp4ContentError('Invalid audio sample-to-chunk table');
+      }
+      previousChunk = entry.firstChunk;
+    }
+    let chunkIndex = 0;
+    let chunkId = 1;
+    let chunkRun = 0;
+    let timingIndex = 0;
+    let remainingSamples = 0;
+    let sampleDuration = 0;
+    let totalDuration = 0;
+    let previousOffset = Number.NEGATIVE_INFINITY;
+    return chapterOffset => {
+      if (chapterOffset < previousOffset) {
+        chunkIndex = chunkRun = timingIndex = remainingSamples = sampleDuration = totalDuration = 0;
+        chunkId = 1;
+      }
+      previousOffset = chapterOffset;
+      // Earlier rejected offsets remain below any later query, even in an unordered table.
+      while (chunkIndex < track.chunkOffsetTable.length && track.chunkOffsetTable[chunkIndex] < chapterOffset) {
+        ++chunkIndex;
+      }
+      const targetChunk = chunkIndex + 1;
+      for (; chunkId < targetChunk; ++chunkId) {
+        while (track.sampleToChunkTable[chunkRun + 1]?.firstChunk <= chunkId) {
+          ++chunkRun;
+        }
+        let samplesPerChunk = track.sampleToChunkTable[chunkRun].samplesPerChunk;
+        while (samplesPerChunk > 0) {
+          while (remainingSamples === 0) {
+            const timing = track.timeToSampleTable[timingIndex++];
+            if (!timing) {
+              throw new Mp4ContentError('Missing audio sample timing for chapter offset');
+            }
+            remainingSamples = timing.count;
+            sampleDuration = timing.duration;
+          }
+          const samples = Math.min(remainingSamples, samplesPerChunk);
+          totalDuration += samples * sampleDuration;
+          if (!Number.isSafeInteger(totalDuration)) {
+            throw new Mp4ContentError('Unsafe audio sample timing for chapter offset');
+          }
+          remainingSamples -= samples;
+          samplesPerChunk -= samples;
+        }
+      }
+      return totalDuration;
+    };
+  }
+}

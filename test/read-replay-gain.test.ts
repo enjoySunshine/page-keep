@@ -1,0 +1,224 @@
+import path from 'node:path';
+import { assert } from 'vitest';
+import type { TagType } from '../lib/common/GenericTagTypes.js';
+import * as mm from '../lib/index.js';
+import { samplePath } from './helpers/util.js';
+
+interface IReplayGainSample {
+  description: string;
+  filename: string;
+  container: string;
+  tagType: TagType;
+  track?: {
+    gain: number;
+    peak: number;
+  };
+  album?: {
+    gain: number;
+    peak: number;
+  };
+}
+
+const samples: IReplayGainSample[] = [
+  {
+    description: 'album',
+    filename: 'mp3/replay-gain/id3v23-txxx-album.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: -24,
+      peak: 0
+    },
+    album: {
+      gain: -12,
+      peak: 0
+    }
+  },
+  {
+    description: 'album-nopeak',
+    filename: 'mp3/replay-gain/id3v23-txxx-album-nopeak.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: 24,
+      peak: -12
+    },
+    album: {
+      gain: 12,
+      peak: 0
+    }
+  },
+  {
+    description: 'case sensitivity',
+    filename: 'mp3/replay-gain/id3v23-txxx-case.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: -12,
+      peak: 0
+    },
+    album: {
+      gain: -24,
+      peak: 0
+    }
+  },
+  {
+    description: 'latin-1',
+    filename: 'mp3/replay-gain/id3v23-txxx-latin1.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: 12,
+      peak: -6
+    }
+  },
+  {
+    description: 'peak',
+    filename: 'mp3/replay-gain/id3v23-txxx-peak.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: 0,
+      peak: 6.0
+    },
+    album: {
+      gain: 0,
+      peak: 12.0
+    }
+  },
+  {
+    description: 'track',
+    filename: 'mp3/replay-gain/id3v23-txxx-track.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: -12,
+      peak: 0
+    },
+    album: {
+      gain: -24,
+      peak: 0
+    }
+  },
+  {
+    description: 'track-nopeak',
+    filename: 'mp3/replay-gain/id3v23-txxx-track-nopeak.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: 12,
+      peak: 0
+    },
+    album: {
+      gain: 0,
+      peak: 6
+    }
+  },
+  {
+    description: 'track-only',
+    filename: 'mp3/replay-gain/id3v23-txxx-track-only.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.3',
+    track: {
+      gain: 12,
+      peak: -6
+    }
+  },
+  {
+    description: 'album',
+    filename: 'mp3/replay-gain/id3v24-txxx-album.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.4',
+    track: {
+      gain: -24,
+      peak: 0
+    },
+    album: {
+      gain: -12,
+      peak: 0
+    }
+  },
+  {
+    description: 'track',
+    filename: 'mp3/replay-gain/id3v24-txxx-track.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.4',
+    track: {
+      gain: -12,
+      peak: 0
+    },
+    album: {
+      gain: -24,
+      peak: 0
+    }
+  },
+  {
+    description: 'track-only',
+    filename: 'mp3/replay-gain/id3v24-txxx-track-only.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.4',
+    track: {
+      gain: 12,
+      peak: -6
+    }
+  },
+  {
+    description: 'utf8',
+    filename: 'mp3/replay-gain/id3v24-txxx-track-only.mp3',
+    container: 'MPEG',
+    tagType: 'ID3v2.4',
+    track: {
+      gain: 12,
+      peak: -6
+    }
+  },
+  {
+    description: 'utf8',
+    filename: 'flac/replay-gain/vorbis.flac',
+    container: 'FLAC',
+    tagType: 'vorbis',
+    track: {
+      gain: -3.26,
+      peak: -5.19595
+    },
+    album: {
+      gain: -3.26,
+      peak: -5.19595
+    }
+  }
+];
+
+/**
+ * Samples provided by: https://github.com/kepstin/replaygain-test-vectors
+ */
+describe('Test Replay-Gain', () => {
+  samples.forEach(sample => {
+    it(`Test ${sample.description}, mapping from tag header: ${sample.tagType}`, async () => {
+      const filePath = path.join(samplePath, sample.filename);
+
+      const metadata = await mm.parseFile(filePath);
+      const { format, common } = metadata;
+
+      assert.strictEqual(format.container, sample.container, 'format.container');
+      assert.deepEqual(format.tagTypes, [sample.tagType], 'format.tagTypes');
+
+      const d = 1 / 1000;
+
+      if (sample.track) {
+        assert.approximately(common.replayGainTrackGain.dB, sample.track.gain, d, 'replay-gain: track gain');
+        assert.approximately(common.replayGainTrackPeak.dB, sample.track.peak, d, 'replay-gain: track peak');
+      } else {
+        assert.isUndefined(common.replayGainTrackGain, 'replay-gain: track gain');
+        assert.isUndefined(common.replayGainTrackPeak, 'replay-gain: track peak');
+      }
+
+      if (sample.album) {
+        assert.approximately(common.replayGainAlbumGain.dB, sample.album.gain, d, 'replay-gain: album gain');
+        assert.approximately(common.replayGainAlbumPeak.dB, sample.album.peak, d, 'replay-gain: album peak');
+      } else {
+        assert.isUndefined(common.replayGainAlbumGain, 'replay-gain: album gain');
+        assert.isUndefined(common.replayGainAlbumPeak, 'replay-gain: album peak');
+      }
+    });
+  });
+});
