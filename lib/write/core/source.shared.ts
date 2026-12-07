@@ -7,6 +7,11 @@ export interface ByteSource {
   readonly tokenizer: IRandomAccessTokenizer;
   readonly size: number;
   /**
+   * The complete in-memory file when the source wraps a buffer, or `undefined` for file-backed sources.
+   * Enables synchronous, allocation-free edits without changing the random-access interface.
+   */
+  readonly dataBuffer?: Uint8Array;
+  /**
    * Read a range of the source.
    *
    * @param offset - Offset of the range in the source
@@ -28,7 +33,10 @@ export function isUint8Array(value: unknown): value is Uint8Array {
 }
 
 export class TokenizerSource implements ByteSource {
-  public constructor(public readonly tokenizer: IRandomAccessTokenizer) {}
+  public constructor(
+    public readonly tokenizer: IRandomAccessTokenizer,
+    public readonly dataBuffer?: Uint8Array
+  ) {}
 
   public get size(): number {
     return this.tokenizer.fileInfo.size;

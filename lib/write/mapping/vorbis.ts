@@ -68,7 +68,7 @@ interface TextFieldMapping {
   multiple: boolean;
 }
 
-const TEXT_FIELDS: readonly TextFieldMapping[] = [
+export const TEXT_FIELDS: readonly TextFieldMapping[] = [
   { patch: 'notes', field: 'NOTES', multiple: true },
   { patch: 'barcode', field: 'BARCODE', multiple: false },
   { patch: 'releaseCountry', field: 'RELEASECOUNTRY', multiple: false },

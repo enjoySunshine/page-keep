@@ -9,6 +9,7 @@ import type { TagPatch, WriteOptions } from '../core/types.js';
 import { serializePicture } from '../flac/picture.js';
 import { applyVorbisPatch } from '../mapping/vorbis.js';
 import { parseVorbisCommentWithSuffix, serializeVorbisComment } from '../vorbis/comment.js';
+import { buildOggInPlaceUpdate } from './inplace.js';
 
 export { crc } from '../../ogg/OggCrc.js';
 
@@ -38,6 +39,20 @@ export async function buildOggUpdate(
   if (options.padding !== undefined || options.replaceId3 || options.stripFlacId3) {
     throw new UnsupportedFeatureError('Ogg does not support padding or ID3 options');
   }
+  // Prefer an in-place edit: it keeps every page at its original offset, so the
+  // audio pages (and any loop points marked on them) survive byte-for-byte.
+  const inPlace = await buildOggInPlaceUpdate(source, patch);
+  if (inPlace.inPlace) {
+    return { chunks: inPlace.chunks, paddingBytes: 0 };
+  }
+  return buildOggRepaginatedUpdate(source, patch);
+}
+
+/**
+ * Full repagination path, used when the comments outgrow the original comment
+ * packet and the page layout has to change.
+ */
+async function buildOggRepaginatedUpdate(source: ByteSource, patch: TagPatch): Promise<OggUpdate> {
   const chunks: WriteChunk[] = [];
   let offset = 0;
   let serial: number | undefined;

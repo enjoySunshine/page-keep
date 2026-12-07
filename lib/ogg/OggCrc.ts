@@ -15,8 +15,10 @@ const table = (() => {
 /** Compute the Ogg CRC-32; an initial value allows checksumming page fragments. */
 export function crc(data: Uint8Array, initialValue = 0): number {
   let value = initialValue;
-  for (const byte of data) {
-    value = ((value << 8) ^ table[((value >>> 24) ^ byte) & 0xff]) >>> 0;
+  // An indexed loop stays on the fast path in V8; `for...of` over a byte array
+  // boxes each element and is several times slower on multi-hundred-kilobyte streams.
+  for (let index = 0; index < data.length; index++) {
+    value = ((value << 8) ^ table[((value >>> 24) ^ data[index]!) & 0xff]) >>> 0;
   }
   return value;
 }

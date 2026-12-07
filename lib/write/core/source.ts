@@ -5,6 +5,9 @@ export type { ByteSource } from './source.shared.js';
 
 /** Open a random-access source from a file path or an in-memory buffer. */
 export async function openSource(input: string | Uint8Array): Promise<ByteSource> {
-  const tokenizer = typeof input === 'string' ? await fromFile(input, { regularFileOnly: true }) : fromBuffer(input);
-  return new TokenizerSource(tokenizer);
+  if (typeof input === 'string') {
+    const tokenizer = await fromFile(input, { regularFileOnly: true });
+    return new TokenizerSource(tokenizer);
+  }
+  return new TokenizerSource(fromBuffer(input), input);
 }

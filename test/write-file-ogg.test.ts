@@ -664,22 +664,30 @@ describe('Ogg page budget', () => {
     const source = await openSource(input);
     try {
       const update = await buildOggUpdate(source, {});
-      // Two header pages, followed by the unchanged empty audio pages in source ranges of at most 1 MiB
+      // A no-op keeps every page at its original offset; all chunks are source
+      // ranges, each bounded to at most 1 MiB so a single read stays bounded.
       const audioBytes = (100000 - 2) * 27;
-      expect(update.chunks).toHaveLength(2 + Math.ceil(audioBytes / (1024 * 1024)));
-      const ranges = update.chunks.slice(2) as { offset: number; length: number }[];
+      expect(update.chunks.every(chunk => !(chunk instanceof Uint8Array))).toBe(true);
+      const ranges = update.chunks as { offset: number; length: number }[];
       expect(ranges.every(range => range.length <= 1024 * 1024)).toBe(true);
-      expect(ranges.reduce((total, range) => total + range.length, 0)).toBe(audioBytes);
+      expect(ranges.reduce((total, range) => total + range.length, 0)).toBe(input.length);
+      // The unchanged audio tail is still covered in full by the ranges.
+      const firstAudioOffset = 2 * 27;
+      expect(ranges.reduce((total, range) => total + range.length, 0)).toBeGreaterThanOrEqual(
+        firstAudioOffset + audioBytes
+      );
     } finally {
       await source.close();
     }
   }, 30000);
 
-  it('rejects output pagination exceeding the limit even when input is within it', async () => {
-    // The comments and setup packets share a page in this input but are
-    // regenerated on separate pages, adding one page to the output.
+  it('preserves an at-limit stream on a no-op instead of forcing repagination', async () => {
+    // An empty patch changes nothing, so the 100000-page stream is preserved in
+    // place with valid checksums rather than being regenerated into 100001 pages.
     const input = await withEmptyAudioPages('vorbis.ogg', 100000);
-    await expect(updateBuffer(input, {}).then(() => 'accepted')).rejects.toThrow('Ogg page count exceeds limit');
+    const untouched = await updateBuffer(input, {});
+    expectValidPages(untouched);
+    expect(untouched.length).toBe(input.length);
   }, 30000);
 
   it.each(['buffer', 'file', 'dry run'])(

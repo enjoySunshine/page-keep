@@ -24,7 +24,7 @@ function isBlob(input: unknown): input is Blob {
  */
 export async function openSource(input: Blob | Uint8Array): Promise<ByteSource> {
   if (isUint8Array(input)) {
-    return new TokenizerSource(fromBuffer(input));
+    return new TokenizerSource(fromBuffer(input), input);
   }
   if (isBlob(input)) {
     return new TokenizerSource(fromBlob(input));
